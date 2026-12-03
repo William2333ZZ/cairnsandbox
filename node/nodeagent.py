@@ -1223,6 +1223,55 @@ def h_resume(h, m, body):
     with sb.lock: sb.ensure_running(); sb.touch()
     return 200, sb.info()
 
+@route("POST", "/sandboxes/([^/]+)/disk")
+def h_expand_disk(h, m, body):
+    """Grow the writable upper offline and cold-boot so the guest sees the new size.
+
+    Snapshot resume keeps the old virtio geometry; only a cold boot re-attaches upper.ext4 at the new length.
+    """
+    sb = get_sb(m.group(1))
+    try:
+        disk = int(body.get("disk") or 0)
+    except (TypeError, ValueError):
+        return 400, {"error": "disk must be an integer MiB"}
+    if not 512 <= disk <= 16384:
+        return 400, {"error": "disk must be 512..16384 MiB"}
+    cur = int(sb.spec.get("disk") or 0)
+    if disk <= cur and sb.vm.status == "running":
+        return 200, sb.info()
+    with sb.lock:
+        if sb.vm.status == "running":
+            do_pause(sb, "expand_disk")
+        elif sb.vm.status not in ("paused", "stopped", "created"):
+            return 409, {"error": f"status {sb.vm.status}"}
+        upper = f"{sb.vm.dir}/upper.ext4"
+        if not os.path.exists(upper):
+            return 500, {"error": "upper.ext4 missing"}
+        t0 = time.monotonic()
+        subprocess.check_call(["truncate", "-s", f"{disk}M", upper])
+        subprocess.run(["e2fsck", "-f", "-y", upper], check=False, capture_output=True)
+        subprocess.run(["resize2fs", upper], check=True, capture_output=True)
+        sb.spec["disk"] = disk
+        save_spec(sb)
+        # Drop pause snapshot: its drive geometry is the old size.
+        shutil.rmtree(f"{sb.vm.dir}/paused", ignore_errors=True)
+        if sb.vm.status == "paused":
+            sb.vm.status = "stopped"
+        try:
+            if sb.vm.proc:
+                sb.vm.kill()
+        except Exception:
+            pass
+        t = sb.vm.boot()
+        sb.boot_mode = "cold"
+        try:
+            sb.vm.guest.exec(f"hostname {sb.id}", user="root")
+        except Exception:
+            pass
+        sb.touch()
+    audit(op="expand_disk", sandbox=sb.id, disk=disk, from_disk=cur, s=round(time.monotonic() - t0, 3), boot_s=round(t, 3))
+    return 200, sb.info()
+
 # ---------------- checkpoints: in-place rollback points (docs/002 沙箱侧 5 状态; D34) ----------------
 CKPT_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,39}$")
 def _ckpt_list(sb): return sb.spec.setdefault("checkpoints", [])
@@ -1552,14 +1601,24 @@ def h_fork(h, m, body):
     sb = get_sb(m.group(1)); n = int(body.get("n", 1)); cls = body.get("class", "ephemeral")
     spec = {**sb.spec, "class": cls, "ttl_idle_s": int(body.get("ttl_idle_s", 600)), "ttl_max_s": int(body.get("ttl_max_s", 0)),
             "qos": body.get("qos", "be" if cls == "ephemeral" else sb.spec.get("qos", "normal"))}
+    if body.get("disk") is not None:
+        try:
+            disk = int(body.get("disk"))
+        except (TypeError, ValueError):
+            return 400, {"error": "disk must be an integer MiB"}
+        if not 512 <= disk <= 16384:
+            return 400, {"error": "disk must be 512..16384 MiB"}
+        # Never shrink below the parent's recorded size.
+        spec["disk"] = max(disk, int(sb.spec.get("disk") or 0))
     err = admit(spec, n)
     if err: return 429, {"error": err, **usage()}
     names = [f"{sb.id}-f{uuid.uuid4().hex[:4]}" for _ in range(n)]; ck = body.get("checkpoint")
     with sb.lock:
         if ck and ck not in [c["name"] for c in _ckpt_list(sb)]: return 404, {"error": f"no checkpoint {ck}"}
         sb.ensure_running(); sb.touch(); t0 = time.monotonic(); qos = spec["qos"] if cls != "ephemeral" else "be"
-        if ck: clones = sb.vm.fork_from_checkpoint(ck, names, qos=qos, on_clone=lambda c: attach_net(c, c.name, spec))     # from a point in the past; the parent is not touched
-        else: clones = sb.vm.fork(names, qos=qos, on_clone=lambda c: attach_net(c, c.name, spec))
+        want = int(spec.get("disk") or 0) or None
+        if ck: clones = sb.vm.fork_from_checkpoint(ck, names, qos=qos, on_clone=lambda c: attach_net(c, c.name, spec), disk_mib=want)
+        else: clones = sb.vm.fork(names, qos=qos, on_clone=lambda c: attach_net(c, c.name, spec), disk_mib=want)
     out = []
     for c in clones:
         c.guest.exec(f"hostname {c.name}", user="root")

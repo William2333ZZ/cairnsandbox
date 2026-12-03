@@ -385,16 +385,18 @@ class VM:
     def checkpoint_drop(self, name):
         shutil.rmtree(f"{self.dir}/ckpt/{name}", ignore_errors=True); self._gc_mem()
 
-    def fork(self, names, root=None, qos="be", on_clone=None):
+    def fork(self, names, root=None, qos="be", on_clone=None, disk_mib=None):
         """Snapshot this VM, spawn clones with their own copy of the upper disk, resume everyone.
-        on_clone(vm) runs before each clone restores (used to attach its own tap)."""
+        on_clone(vm) runs before each clone restores (used to attach its own tap).
+        `disk_mib` may enlarge each clone's writable layer (sparse grow + resize2fs) before restore."""
         snap = f"{self.dir}/fork-snap"          # Diff, then squash: one sparse memory file every clone maps and shares
         self.snapshot(snap, mem_file=f"{self.dir}/mem/{self._stamp()}.bin"); self.kill()
         self.mem_chain = json.load(open(f"{snap}/chain.json")); self._squash(snap, "fork")
         clones = [VM(n, self.kernel_src, self.base_src, f"{self.dir}/upper.ext4",
                      self.vcpu, self.mem, root or os.path.dirname(self.dir), qos,
                      layers=self.layers, pmem_base=self.pmem_base, balloon=self.balloon,
-                     jail=({**self.jail, "uid": self.jail["uid"] + 1 + i} if self.jail else None)) for i, n in enumerate(names)]
+                     jail=({**self.jail, "uid": self.jail["uid"] + 1 + i} if self.jail else None),
+                     disk_mib=disk_mib) for i, n in enumerate(names)]
         self.restore(snap, fixup=False)
         for c in clones:
             if on_clone: on_clone(c)
@@ -402,7 +404,7 @@ class VM:
         shutil.rmtree(snap, ignore_errors=True); self._gc_mem()   # clones hold hardlinks to the fork layer
         return clones
 
-    def fork_from_checkpoint(self, name, names, root=None, qos="be", on_clone=None):
+    def fork_from_checkpoint(self, name, names, root=None, qos="be", on_clone=None, disk_mib=None):
         """Clones started from checkpoint `name` (its memory chain and its copy of the writable layer); the parent keeps running untouched
         (docs/002 沙箱侧 5 Fork: a Fork is from a Snapshot, and a Checkpoint is one)."""
         d = f"{self.dir}/ckpt/{name}"
@@ -410,7 +412,8 @@ class VM:
         clones = [VM(n, self.kernel_src, self.base_src, f"{d}/upper.ext4",
                      self.vcpu, self.mem, root or os.path.dirname(self.dir), qos,
                      layers=self.layers, pmem_base=self.pmem_base, balloon=self.balloon,
-                     jail=({**self.jail, "uid": self.jail["uid"] + 1 + i} if self.jail else None)) for i, n in enumerate(names)]
+                     jail=({**self.jail, "uid": self.jail["uid"] + 1 + i} if self.jail else None),
+                     disk_mib=disk_mib) for i, n in enumerate(names)]
         for c in clones:
             if on_clone: on_clone(c)
             c.restore(d, merge_cache=f"{d}/merged.bin")
